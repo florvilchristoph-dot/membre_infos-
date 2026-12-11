@@ -1,0 +1,674 @@
+
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#123b7a">
+<title>Vérification hors ligne — MEDFAH</title>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="config.js"></script>
+
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f2f5fa;color:#172033;font-family:Arial,sans-serif;padding:18px}
+main{max-width:620px;margin:20px auto}
+header,.panel{background:#fff;border-radius:16px;padding:20px;margin-bottom:16px;box-shadow:0 4px 16px #14213d12}
+header{text-align:center;border-top:5px solid #123b7a}
+h1{font-size:23px;color:#123b7a;margin:4px 0 8px}
+h2{font-size:18px;margin:0 0 12px;color:#123b7a}
+p{line-height:1.5}
+label{display:block;font-weight:bold;font-size:14px;margin:12px 0 6px}
+input{width:100%;padding:13px;border:1px solid #cbd5e1;border-radius:9px;font-size:16px}
+button,.linkbtn{display:block;width:100%;border:0;border-radius:9px;padding:13px;margin-top:12px;background:#123b7a;color:white;font-size:15px;font-weight:bold;text-align:center;text-decoration:none;cursor:pointer}
+button.secondary{background:#e8edf5;color:#172033}
+button:disabled{opacity:.55}
+.note{font-size:13px;color:#526078;background:#f5f8fc;border-radius:9px;padding:11px}
+.message{padding:12px;border-radius:9px;margin-top:12px;background:#eef4ff;overflow-wrap:anywhere}
+.error{background:#fff0f0;color:#a32121}
+.success{background:#eaf8ef;color:#176534}
+.hidden{display:none!important}
+video{width:100%;border-radius:12px;background:#111;max-height:360px}
+.result{margin-top:14px;padding:15px;border:1px solid #dbe3ef;border-radius:12px;background:#fbfdff;overflow-wrap:anywhere}
+.row{padding:8px 0;border-bottom:1px solid #e8edf3}
+.row:last-child{border:0}
+.small{font-size:12px;color:#64748b}
+</style>
+</head>
+
+<body>
+<main>
+
+<header>
+<h1>MEDFAH — Vérification des cartes</h1>
+<p>Accès réservé aux téléphones des administrateurs autorisés.</p>
+</header>
+
+<section class="panel" id="loginPanel">
+<h2>Connexion administrateur</h2>
+<p class="note">La première autorisation et la première synchronisation doivent être effectuées avec Internet.</p>
+
+<form id="loginForm">
+<label for="email">Adresse e-mail</label>
+<input id="email" type="email" autocomplete="username" required>
+
+<label for="password">Mot de passe</label>
+<input id="password" type="password" autocomplete="current-password" required>
+
+<button id="loginButton" type="submit">Se connecter</button>
+</form>
+<div id="loginMessage" class="message hidden" role="status"></div>
+</section>
+
+<section class="panel hidden" id="setupPanel">
+<h2>Autoriser ce téléphone et synchroniser</h2>
+
+<label for="deviceName">Nom de ce téléphone</label>
+<input id="deviceName" maxlength="80" placeholder="Ex. Téléphone administrateur principal">
+
+<label for="pin">Créer un code PIN de 6 chiffres</label>
+<input id="pin" type="password" inputmode="numeric" maxlength="6" placeholder="6 chiffres">
+
+<label for="pinConfirm">Confirmer le code PIN</label>
+<input id="pinConfirm" type="password" inputmode="numeric" maxlength="6" placeholder="Répéter le PIN">
+
+<p class="note">Choisissez un PIN différent du mot de passe de votre compte administrateur.</p>
+
+<button id="syncButton" type="button">Autoriser et synchroniser</button>
+<div id="syncMessage" class="message hidden" role="status"></div>
+</section>
+
+<section class="panel" id="offlinePanel">
+<h2>Ouvrir les données hors ligne</h2>
+<p class="note">Entrez le PIN défini lors de la synchronisation sur ce téléphone.</p>
+
+<label for="offlinePin">Code PIN</label>
+<input id="offlinePin" type="password" inputmode="numeric" maxlength="6" placeholder="6 chiffres">
+
+<button id="unlockButton" type="button">Déverrouiller les données</button>
+<div id="offlineMessage" class="message hidden" role="status"></div>
+</section>
+
+<section class="panel hidden" id="verifyPanel">
+<h2>Vérifier une carte</h2>
+<p id="syncInfo" class="note"></p>
+
+<label for="searchValue">QR Token, numéro de carte ou code membre</label>
+<input id="searchValue" autocomplete="off" placeholder="Scanner ou saisir le code">
+
+<button id="searchButton" type="button">Vérifier la carte</button>
+<button id="cameraButton" type="button" class="secondary">Scanner avec la caméra</button>
+
+<div id="cameraBox" class="hidden">
+<video id="cameraVideo" playsinline></video>
+<button id="stopCamera" type="button" class="secondary">Fermer la caméra</button>
+</div>
+
+<div id="verifyResult" aria-live="polite"></div>
+<button id="lockButton" type="button" class="secondary">Verrouiller les données</button>
+</section>
+
+<a class="linkbtn" href="medfah.html">Retour à l’administration MEDFAH</a>
+
+<p class="small">
+Attention : une vérification hors ligne utilise la dernière copie synchronisée.
+Une carte peut avoir été modifiée ou désactivée depuis cette date.
+</p>
+
+</main>
+
+<script>
+(() => {
+"use strict";
+
+const DB_NAME = "medfah_offline_verification";
+const STORE = "secure_copy";
+const DEVICE_KEY = "medfah_offline_device_id";
+
+const $ = id => document.getElementById(id);
+
+let supabaseClient = null;
+let currentUser = null;
+let localCards = [];
+let cameraStream = null;
+let scanning = false;
+
+function show(id, visible=true) {
+    $(id).classList.toggle("hidden", !visible);
+}
+
+function message(id, text, type="") {
+    const el = $(id);
+    el.textContent = text;
+    el.className = "message" + (type ? " " + type : "");
+}
+
+function getDeviceId() {
+    let id = localStorage.getItem(DEVICE_KEY);
+
+    if (!id) {
+        id = crypto.randomUUID();
+        localStorage.setItem(DEVICE_KEY, id);
+    }
+
+    return id;
+}
+
+function openDb() {
+    return new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, 1);
+
+        req.onupgradeneeded = () => {
+            if (!req.result.objectStoreNames.contains(STORE)) {
+                req.result.createObjectStore(STORE);
+            }
+        };
+
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+}
+
+async function saveRecord(record) {
+    const db = await openDb();
+
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, "readwrite");
+        tx.objectStore(STORE).put(record, "cards");
+
+        tx.oncomplete = () => {
+            db.close();
+            resolve();
+        };
+
+        tx.onerror = () => {
+            db.close();
+            reject(tx.error);
+        };
+    });
+}
+
+async function readRecord() {
+    const db = await openDb();
+
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, "readonly");
+        const req = tx.objectStore(STORE).get("cards");
+
+        req.onsuccess = () => {
+            const value = req.result || null;
+            db.close();
+            resolve(value);
+        };
+
+        req.onerror = () => {
+            db.close();
+            reject(req.error);
+        };
+    });
+}
+
+function toBase64(bytes) {
+    let binary = "";
+    new Uint8Array(bytes).forEach(b => binary += String.fromCharCode(b));
+    return btoa(binary);
+}
+
+function fromBase64(value) {
+    return Uint8Array.from(atob(value), c => c.charCodeAt(0));
+}
+
+async function deriveKey(pin, salt) {
+    const material = await crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode(pin),
+        "PBKDF2",
+        false,
+        ["deriveKey"]
+    );
+
+    return crypto.subtle.deriveKey(
+        {
+            name: "PBKDF2",
+            salt,
+            iterations: 310000,
+            hash: "SHA-256"
+        },
+        material,
+        {name: "AES-GCM", length: 256},
+        false,
+        ["encrypt", "decrypt"]
+    );
+}
+
+async function encryptCards(cards, pin) {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveKey(pin, salt);
+
+    const payload = {
+        cards,
+        syncedAt: new Date().toISOString()
+    };
+
+    const cipher = await crypto.subtle.encrypt(
+        {name: "AES-GCM", iv},
+        key,
+        new TextEncoder().encode(JSON.stringify(payload))
+    );
+
+    await saveRecord({
+        salt: toBase64(salt),
+        iv: toBase64(iv),
+        cipher: toBase64(cipher),
+        version: 1
+    });
+}
+
+async function decryptCards(record, pin) {
+    const key = await deriveKey(pin, fromBase64(record.salt));
+
+    const plain = await crypto.subtle.decrypt(
+        {name: "AES-GCM", iv: fromBase64(record.iv)},
+        key,
+        fromBase64(record.cipher)
+    );
+
+    return JSON.parse(new TextDecoder().decode(plain));
+}
+
+function normalize(value) {
+    return String(value || "")
+        .trim()
+        .toLocaleLowerCase("fr")
+        .replace(/\s+/g, "");
+}
+
+function extractValue(raw) {
+    const value = String(raw || "").trim();
+
+    try {
+        const url = new URL(value);
+        return url.searchParams.get("qr_token") || value;
+    } catch (_) {
+        return value;
+    }
+}
+
+function displayResult(card) {
+    const box = $("verifyResult");
+    box.replaceChildren();
+
+    const article = document.createElement("div");
+    article.className = "result";
+
+    if (!card) {
+        const title = document.createElement("h3");
+        title.textContent = "Carte introuvable dans la copie locale";
+        article.appendChild(title);
+
+        const note = document.createElement("p");
+        note.textContent = "Ce code ne figure pas dans les données synchronisées sur ce téléphone. Connectez-vous à Internet pour une vérification à jour.";
+        article.appendChild(note);
+    } else {
+        const title = document.createElement("h3");
+        title.textContent = "Carte trouvée dans la copie locale MEDFAH";
+        article.appendChild(title);
+
+        const fields = [
+            ["Nom", card.nom],
+            ["Prénom", card.prenom],
+            ["N° carte", card.numero_carte],
+            ["Code membre", card.code],
+            ["Statut enregistré", card.status]
+        ];
+
+        fields.forEach(([label, value]) => {
+            const row = document.createElement("div");
+            row.className = "row";
+
+            const strong = document.createElement("strong");
+            strong.textContent = label + " : ";
+
+            row.append(strong, document.createTextNode(value || "—"));
+            article.appendChild(row);
+        });
+
+        const note = document.createElement("p");
+        note.className = "small";
+        note.textContent = "Résultat basé sur la dernière synchronisation. Il ne confirme pas les changements effectués depuis.";
+        article.appendChild(note);
+    }
+
+    box.appendChild(article);
+}
+
+function verifyValue(raw) {
+    const value = normalize(extractValue(raw));
+    if (!value) return;
+
+    const card = localCards.find(member =>
+        [member.qr_token, member.numero_carte, member.code]
+            .some(item => normalize(item) === value)
+    );
+
+    displayResult(card);
+}
+
+async function verifyRole(userId) {
+    const {data, error} = await supabaseClient
+        .from("medfah_user_roles")
+        .select("role")
+        .eq("user_id", userId)
+        .maybeSingle();
+
+    if (error) throw error;
+
+    if (!data || !["admin_principal", "admin_secondaire"].includes(data.role)) {
+        throw new Error("Ce compte n’est pas autorisé.");
+    }
+
+    return data.role;
+}
+
+async function syncData() {
+    if (!currentUser) {
+        throw new Error("Connectez-vous d’abord.");
+    }
+
+    const pin = $("pin").value;
+    const confirm = $("pinConfirm").value;
+    const name = $("deviceName").value.trim();
+
+    if (!/^\d{6}$/.test(pin)) {
+        throw new Error("Le PIN doit contenir exactement 6 chiffres.");
+    }
+
+    if (pin !== confirm) {
+        throw new Error("Les deux PIN ne correspondent pas.");
+    }
+
+    if (name.length < 2) {
+        throw new Error("Donnez un nom à ce téléphone.");
+    }
+
+    const deviceId = getDeviceId();
+
+    const {error: registerError} = await supabaseClient.rpc(
+        "medfah_enregistrer_appareil_hors_ligne",
+        {
+            p_device_id: deviceId,
+            p_device_name: name
+        }
+    );
+
+    if (registerError) throw registerError;
+
+    const {data, error} = await supabaseClient.rpc(
+        "medfah_synchroniser_cartes_hors_ligne",
+        {p_device_id: deviceId}
+    );
+
+    if (error) throw error;
+    if (!Array.isArray(data)) {
+        throw new Error("Réponse de synchronisation invalide.");
+    }
+
+    await encryptCards(data, pin);
+
+    localCards = data;
+
+    $("syncInfo").textContent =
+        "Dernière synchronisation : " +
+        new Date().toLocaleString("fr-FR") +
+        " — " + data.length + " fiches enregistrées.";
+
+    $("offlinePin").value = pin;
+    $("pin").value = "";
+    $("pinConfirm").value = "";
+
+    show("verifyPanel", true);
+
+    message(
+        "syncMessage",
+        "Téléphone autorisé et synchronisation terminée : " +
+        data.length + " fiches reçues.",
+        "success"
+    );
+}
+
+async function unlockOffline() {
+    const record = await readRecord();
+
+    if (!record) {
+        throw new Error("Aucune copie locale. Connectez ce téléphone à Internet et effectuez la première synchronisation.");
+    }
+
+    const pin = $("offlinePin").value;
+
+    if (!/^\d{6}$/.test(pin)) {
+        throw new Error("Entrez le PIN à 6 chiffres.");
+    }
+
+    let payload;
+
+    try {
+        payload = await decryptCards(record, pin);
+    } catch (_) {
+        throw new Error("PIN incorrect ou copie locale illisible.");
+    }
+
+    localCards = payload.cards || [];
+
+    $("syncInfo").textContent =
+        "Dernière synchronisation : " +
+        new Date(payload.syncedAt).toLocaleString("fr-FR") +
+        " — " + localCards.length + " fiches enregistrées.";
+
+    show("verifyPanel", true);
+    show("offlinePanel", false);
+    show("loginPanel", false);
+}
+
+async function startCamera() {
+    if (!("BarcodeDetector" in window)) {
+        message(
+            "offlineMessage",
+            "Le scan QR n’est pas pris en charge par ce navigateur. Utilisez le champ de saisie ou un navigateur compatible.",
+            "error"
+        );
+        show("offlineMessage", true);
+        return;
+    }
+
+    try {
+        const detector = new BarcodeDetector({formats: ["qr_code"]});
+
+        cameraStream = await navigator.mediaDevices.getUserMedia({
+            video: {facingMode: {ideal: "environment"}},
+            audio: false
+        });
+
+        $("cameraVideo").srcObject = cameraStream;
+        await $("cameraVideo").play();
+
+        show("cameraBox", true);
+        scanning = true;
+
+        const scan = async () => {
+            if (!scanning) return;
+
+            try {
+                const codes = await detector.detect($("cameraVideo"));
+
+                if (codes.length && codes[0].rawValue) {
+                    $("searchValue").value = codes[0].rawValue;
+                    verifyValue(codes[0].rawValue);
+                    stopCamera();
+                    return;
+                }
+            } catch (_) {}
+
+            if (scanning) requestAnimationFrame(scan);
+        };
+
+        requestAnimationFrame(scan);
+
+    } catch (error) {
+        message("offlineMessage", "Impossible d’ouvrir la caméra : " + error.message, "error");
+        show("offlineMessage", true);
+    }
+}
+
+function stopCamera() {
+    scanning = false;
+
+    if (cameraStream) {
+        cameraStream.getTracks().forEach(track => track.stop());
+    }
+
+    cameraStream = null;
+    $("cameraVideo").srcObject = null;
+    show("cameraBox", false);
+}
+
+async function init() {
+    if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.register("medfah-offline-sw.js")
+            .catch(error => console.warn("Service worker:", error));
+    }
+
+    if (
+        window.supabase &&
+        window.SUPABASE_URL &&
+        window.SUPABASE_ANON_KEY
+    ) {
+        supabaseClient = window.supabase.createClient(
+            window.SUPABASE_URL,
+            window.SUPABASE_ANON_KEY
+        );
+
+        try {
+            const {data} = await supabaseClient.auth.getSession();
+
+            if (data.session) {
+                const role = await verifyRole(data.session.user.id);
+                currentUser = data.session.user;
+
+                message(
+                    "loginMessage",
+                    "Session ouverte — rôle : " + role,
+                    "success"
+                );
+
+                show("loginMessage", true);
+                show("setupPanel", true);
+            }
+        } catch (error) {
+            console.warn("Session administrateur:", error.message);
+        }
+    }
+
+    if (!navigator.onLine) {
+        show("loginPanel", false);
+        show("setupPanel", false);
+    }
+}
+
+$("loginForm").addEventListener("submit", async event => {
+    event.preventDefault();
+
+    if (!supabaseClient) {
+        message("loginMessage", "Connexion Internet ou configuration Supabase indisponible.", "error");
+        show("loginMessage", true);
+        return;
+    }
+
+    $("loginButton").disabled = true;
+
+    try {
+        const {data, error} = await supabaseClient.auth.signInWithPassword({
+            email: $("email").value.trim(),
+            password: $("password").value
+        });
+
+        if (error) throw error;
+
+        const role = await verifyRole(data.user.id);
+        currentUser = data.user;
+
+        message(
+            "loginMessage",
+            "Connexion confirmée — rôle : " + role + ". Vous pouvez autoriser ce téléphone.",
+            "success"
+        );
+
+        show("loginMessage", true);
+        show("setupPanel", true);
+
+    } catch (error) {
+        message("loginMessage", error.message || "Connexion impossible.", "error");
+        show("loginMessage", true);
+
+    } finally {
+        $("loginButton").disabled = false;
+    }
+});
+
+$("syncButton").addEventListener("click", async () => {
+    $("syncButton").disabled = true;
+
+    try {
+        await syncData();
+    } catch (error) {
+        message("syncMessage", error.message || "Synchronisation impossible.", "error");
+        show("syncMessage", true);
+    } finally {
+        $("syncButton").disabled = false;
+    }
+});
+
+$("unlockButton").addEventListener("click", async () => {
+    $("unlockButton").disabled = true;
+
+    try {
+        await unlockOffline();
+    } catch (error) {
+        message("offlineMessage", error.message || "Déverrouillage impossible.", "error");
+        show("offlineMessage", true);
+    } finally {
+        $("unlockButton").disabled = false;
+    }
+});
+
+$("searchButton").addEventListener("click", () => {
+    verifyValue($("searchValue").value);
+});
+
+$("searchValue").addEventListener("keydown", event => {
+    if (event.key === "Enter") {
+        verifyValue(event.target.value);
+    }
+});
+
+$("cameraButton").addEventListener("click", startCamera);
+$("stopCamera").addEventListener("click", stopCamera);
+
+$("lockButton").addEventListener("click", () => {
+    stopCamera();
+    localCards = [];
+    $("verifyResult").replaceChildren();
+    show("verifyPanel", false);
+    show("offlinePanel", true);
+    $("offlinePin").value = "";
+});
+
+window.addEventListener("beforeunload", stopCamera);
+
+document.addEventListener("DOMContentLoaded", init);
+
+})();
+</script>
+</body>
+</html>
