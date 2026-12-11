@@ -471,11 +471,12 @@ async function unlockOffline() {
     show("loginPanel", false);
 }
 
+
 async function startCamera() {
     if (!("BarcodeDetector" in window)) {
         message(
             "offlineMessage",
-            "Le scan QR n’est pas pris en charge par ce navigateur. Utilisez le champ de saisie ou un navigateur compatible.",
+            "Ce navigateur ne prend pas en charge la lecture QR automatique. Utilisez le champ de saisie.",
             "error"
         );
         show("offlineMessage", true);
@@ -483,43 +484,112 @@ async function startCamera() {
     }
 
     try {
-        const detector = new BarcodeDetector({formats: ["qr_code"]});
-
-        cameraStream = await navigator.mediaDevices.getUserMedia({
-            video: {facingMode: {ideal: "environment"}},
-            audio: false
+        const detector = new BarcodeDetector({
+            formats: ["qr_code"]
         });
 
-        $("cameraVideo").srcObject = cameraStream;
-        await $("cameraVideo").play();
+        cameraStream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: {
+                facingMode: { ideal: "environment" },
+                width: { ideal: 1280 },
+                height: { ideal: 720 }
+            }
+        });
+
+        const video = $("cameraVideo");
+        video.srcObject = cameraStream;
+
+        await video.play();
+
+        // Eseye aktive autofocus kamera a.
+        try {
+            const track = cameraStream.getVideoTracks()[0];
+
+            if (track && track.applyConstraints) {
+                await track.applyConstraints({
+                    advanced: [{ focusMode: "continuous" }]
+                });
+            }
+        } catch (_) {
+            // Gen kamera ki pa sipòte reglaj autofocus sa a.
+        }
 
         show("cameraBox", true);
+        show("offlineMessage", true);
+
+        message(
+            "offlineMessage",
+            "Recherche du QR Code... Gardez la carte à une distance où le code reste bien net.",
+            "success"
+        );
+
         scanning = true;
 
+        let scanBusy = false;
+
         const scan = async () => {
-            if (!scanning) return;
+            if (!scanning || !cameraStream) return;
 
-            try {
-                const codes = await detector.detect($("cameraVideo"));
+            if (
+                video.readyState >= 2 &&
+                video.videoWidth > 0 &&
+                video.videoHeight > 0 &&
+                !scanBusy
+            ) {
+                scanBusy = true;
 
-                if (codes.length && codes[0].rawValue) {
-                    $("searchValue").value = codes[0].rawValue;
-                    verifyValue(codes[0].rawValue);
-                    stopCamera();
-                    return;
+                try {
+                    const codes = await detector.detect(video);
+
+                    if (codes.length > 0 && codes[0].rawValue) {
+                        const valeurQR = codes[0].rawValue;
+
+                        $("searchValue").value = valeurQR;
+
+                        stopCamera();
+                        verifyValue(valeurQR);
+
+                        message(
+                            "offlineMessage",
+                            "QR Code lu avec succès.",
+                            "success"
+                        );
+
+                        return;
+                    }
+                } catch (error) {
+                    message(
+                        "offlineMessage",
+                        "Lecture QR en cours. Gardez le code bien visible et stable devant la caméra.",
+                        "error"
+                    );
+                } finally {
+                    scanBusy = false;
                 }
-            } catch (_) {}
+            }
 
-            if (scanning) requestAnimationFrame(scan);
+            if (scanning) {
+                setTimeout(scan, 300);
+            }
         };
 
-        requestAnimationFrame(scan);
+        scan();
 
     } catch (error) {
-        message("offlineMessage", "Impossible d’ouvrir la caméra : " + error.message, "error");
+        stopCamera();
+
+        message(
+            "offlineMessage",
+            "Impossible de démarrer la lecture QR : " +
+            (error.message || "Erreur de caméra."),
+            "error"
+        );
+
         show("offlineMessage", true);
     }
 }
+
 
 function stopCamera() {
     scanning = false;
